@@ -1,13 +1,12 @@
 import * as Crypto from 'expo-crypto';
 import * as FileSystem from 'expo-file-system/legacy';
-import { openDatabaseAsync, type SQLiteDatabase } from 'expo-sqlite';
+import { backupDatabaseAsync, openDatabaseAsync, type SQLiteDatabase } from 'expo-sqlite';
 import { Platform } from 'react-native';
 
 import { AppError } from '@/i18n/errors';
 import type { BackupFileMetadata, CloudBackup } from '@/lib/backup/types';
 
 const DATABASE_NAME = 'cashio.db';
-const BACKUP_FILE_NAME = 'cashio-backup.db';
 const RESTORE_CANDIDATE_NAME = 'cashio-restore-candidate.db';
 
 function requireNativePlatform() {
@@ -57,34 +56,63 @@ async function withDatabase<T>(
   }
 }
 
-export async function createLocalBackup(currentDb?: SQLiteDatabase): Promise<CloudBackup> {
+export async function createLocalBackup(
+  currentDb?: SQLiteDatabase
+): Promise<CloudBackup & { localUri: string }> {
   requireNativePlatform();
 
-  return withDatabase(currentDb, async (db) => {
-    await db.execAsync('PRAGMA wal_checkpoint(TRUNCATE);');
+  const backupFileName = `cashio-backup-${Crypto.randomUUID()}.db`;
+  const backupUri = getCacheFileUri(backupFileName);
 
-    const sourceUri = ensureFileUri(db.databasePath);
-    const backupUri = getCacheFileUri(BACKUP_FILE_NAME);
-    await FileSystem.copyAsync({ from: sourceUri, to: backupUri });
+  try {
+    return await withDatabase(currentDb, async (db) => {
+      const destination = await openDatabaseAsync(
+        backupFileName,
+        undefined,
+        getCacheDatabaseDirectory()
+      );
 
-    const fileInfo = await FileSystem.getInfoAsync(backupUri);
-    if (!fileInfo.exists) {
-      throw new AppError({ code: 'backupPrepareFailed' });
-    }
+      try {
+        await backupDatabaseAsync({ sourceDatabase: db, destDatabase: destination });
 
-    const databaseBase64 = await FileSystem.readAsStringAsync(backupUri, {
-      encoding: FileSystem.EncodingType.Base64,
+        // A fresh destination must contain Cash IO's schema before it can replace a backup.
+        const transactionsTable = await destination.getFirstAsync(
+          "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'transactions'"
+        );
+        if (!transactionsTable) {
+          throw new AppError({ code: 'backupPrepareFailed' });
+        }
+      } finally {
+        await destination.closeAsync();
+      }
+
+      const fileInfo = await FileSystem.getInfoAsync(backupUri);
+      if (!fileInfo.exists || !fileInfo.size) {
+        throw new AppError({ code: 'backupPrepareFailed' });
+      }
+
+      const databaseBase64 = await FileSystem.readAsStringAsync(backupUri, {
+        encoding: FileSystem.EncodingType.Base64,
+      });
+      const metadata: BackupFileMetadata = {
+        app: 'Cash IO',
+        databaseName: DATABASE_NAME,
+        createdAt: new Date().toISOString(),
+        hash: await hashBase64(databaseBase64),
+        size: fileInfo.size,
+      };
+
+      return { databaseBase64, localUri: backupUri, metadata };
     });
-    const metadata: BackupFileMetadata = {
-      app: 'Cash IO',
-      databaseName: DATABASE_NAME,
-      createdAt: new Date().toISOString(),
-      hash: await hashBase64(databaseBase64),
-      size: fileInfo.size ?? 0,
-    };
+  } catch (error) {
+    await removeLocalBackupFile(backupUri);
+    throw error;
+  }
+}
 
-    return { databaseBase64, localUri: backupUri, metadata };
-  });
+export async function removeLocalBackupFile(uri: string): Promise<void> {
+  // The cache file is disposable; a cleanup failure must not hide a backup error.
+  await FileSystem.deleteAsync(uri, { idempotent: true }).catch(() => undefined);
 }
 
 export async function validateBackup(backup: CloudBackup) {
