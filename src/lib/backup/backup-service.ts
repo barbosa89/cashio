@@ -1,7 +1,11 @@
 import type { SQLiteDatabase } from 'expo-sqlite';
 
 import { AppError, getErrorDescriptor } from '@/i18n/errors';
-import { createLocalBackup, restoreLocalBackup } from '@/lib/backup/local-backup';
+import {
+  createLocalBackup,
+  removeLocalBackupFile,
+  restoreLocalBackup,
+} from '@/lib/backup/local-backup';
 import { getBackupProvider, getDefaultBackupProviderId } from '@/lib/backup/providers';
 import {
   getBackupMetadata,
@@ -79,7 +83,11 @@ export async function runBackupNow(db?: SQLiteDatabase) {
   try {
     await provider.connect();
     const backup = await createLocalBackup(db);
-    await provider.upload(backup);
+    try {
+      await provider.upload(backup);
+    } finally {
+      await removeLocalBackupFile(backup.localUri);
+    }
 
     return updateBackupMetadata((currentMetadata) => ({
       ...currentMetadata,
